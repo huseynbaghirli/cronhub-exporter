@@ -1,0 +1,14 @@
+# One log file per job under /var/log/cronhub, appended to on every run.
+# Without this a job on a */5 schedule quietly fills the disk.
+/var/log/cronhub/*.log {
+    daily
+    rotate 14
+    maxsize 50M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su cronhub cronhub
+    create 0640 cronhub cronhub
+}

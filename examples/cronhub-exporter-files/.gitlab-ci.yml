@@ -1,0 +1,31 @@
+# The whole pipeline for this repo.
+#
+# There is no logic here on purpose: the stages live in the config repo, so
+# a pipeline change rolls out to every jobs repo at once and nobody has to
+# copy YAML between them.
+#
+# What it does, per branch:
+#   validate   loads every job file - a broken one never merges
+#   normalize  fills in short_id and $schema, pushes the result back
+#   deploy     tells this branch's servers to sync to that exact commit
+#
+# One branch, one system: pushing to `AvisSystem` deploys to the hosts in
+# CRONHUB_SSH_HOSTS_AvisSystem, and every metric those boxes export carries
+# branch="AvisSystem".
+
+include:
+  - project: 'ops/cronhub-exporter-config'
+    ref: main
+    file: 'ci/jobs-repo.yml'
+
+variables:
+  # where the engine (and the pipeline above) lives
+  CRONHUB_ENGINE_PATH: ops/cronhub-exporter-config
+
+# Everything else is set in Settings > CI/CD > Variables:
+#
+#   CRONHUB_PUSH_TOKEN            (masked)      project access token, write_repository
+#   CRONHUB_SSH_KEY               (type: File)  deploy user's private key
+#   CRONHUB_KNOWN_HOSTS           (type: File)  ssh-keyscan output for the servers
+#   CRONHUB_SSH_HOSTS_AvisSystem                deploy@10.0.0.5
+#   CRONHUB_SSH_HOSTS_Haproxy                   deploy@10.0.0.6

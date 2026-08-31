@@ -95,3 +95,13 @@ values.hcl
 # Openvpn certificates
 *.ovpn
 **/*.ovpn
+
+# Build artefacts
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+
+# Regenerable offline bundle - rebuild with deploy/fetch-offline-packages.sh
+vendor/packages/
+vendor/wheels/

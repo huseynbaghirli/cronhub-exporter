@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cronhub"
+version = "2.0.0"
+description = "GitOps cron runner and Prometheus exporter - jobs are JSON files in git, cron runs them, this exports what happened"
+requires-python = ">=3.9"
+# Deliberately empty. This runs as short-lived processes started by cron on a
+# plain VM, so every extra wheel is another thing to keep patched on a host
+# that has no container to rebuild.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+cronhub-run = "cronhub.cli.run:main"
+cronhub-render = "cronhub.cli.render:main"
+cronhub-validate = "cronhub.cli.validate:main"
+cronhub-exporter = "cronhub.cli.serve:main"
+cronhub-migrate = "cronhub.cli.migrate:main"
+cronhub-fixup = "cronhub.cli.fixup:main"
+
+[tool.setuptools.packages.find]
+include = ["cronhub*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

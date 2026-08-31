@@ -1,0 +1,14 @@
+{
+  "$schema": "../../schema/job.schema.json",
+  "short_id": 5,
+  "name": "Job queue depth",
+  "description": "Pending jobs and how old the oldest one is. A JSON object exports one series per numeric key.",
+
+  "cron": "*/5 * * * *",
+  "type": "shell",
+  "command": "redis-cli --no-raw -h redis01 eval \"return cjson.encode({value = redis.call('llen', 'queue'), oldest_seconds = tonumber(redis.call('get', 'queue:oldest') or 0)})\" 0",
+  "timeout": 60,
+
+  "thresholds": { "red": 5000, "yellow": 1000, "direction": "above" },
+  "labels": { "panelname": "Queue depth", "team": "platform" }
+}

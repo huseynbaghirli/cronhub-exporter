@@ -1,0 +1,40 @@
+[Unit]
+Description=CronHub Prometheus exporter
+Documentation=https://github.com/huseynbaghirli/cronhub-exporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@RUN_USER@
+Group=@RUN_USER@
+ExecStart=@PREFIX@/venv/bin/cronhub-exporter
+Restart=always
+RestartSec=5
+
+Environment=CRONHUB_BRANCHES_DIR=/etc/cronhub/branches
+Environment=CRONHUB_TEXTFILE_DIR=/var/lib/cronhub/textfile
+Environment=CRONHUB_LISTEN_HOST=0.0.0.0
+Environment=CRONHUB_LISTEN_PORT=9105
+
+# This process only reads job files and serves them; it never runs a job, so
+# it gets nothing it does not need.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadOnlyPaths=/etc/cronhub
+ReadWritePaths=/var/lib/cronhub
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

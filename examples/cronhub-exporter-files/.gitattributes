@@ -1,0 +1,4 @@
+# These files are extracted onto a Linux server and read by cron. Pin LF so
+# a contributor on Windows cannot commit CRLF into them, whatever their
+# core.autocrlf is set to.
+* text=auto eol=lf

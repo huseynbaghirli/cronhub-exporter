@@ -1,0 +1,212 @@
+# Reusable pipeline for a cronhub jobs repo (cronhub-exporter-files).
+#
+# The jobs repo includes this file and sets a couple of variables; it carries
+# no pipeline logic of its own, so a change here rolls out to every jobs repo
+# at once:
+#
+#     include:
+#       - project: 'ops/cronhub-exporter-config'
+#         ref: main
+#         file: 'ci/jobs-repo.yml'
+#
+#     variables:
+#       CRONHUB_ENGINE_PATH: ops/cronhub-exporter-config
+#
+# ---------------------------------------------------------------------------
+# No `image:` anywhere on purpose - these run on a shell runner. The runner
+# host needs exactly three things:
+#
+#     git, python3 (>= 3.9) with python3-venv, and ssh
+#
+# The engine is not installed from PyPI either: the config repo carries its
+# own prebuilt wheel in vendor/wheels, so this works on a runner with no
+# route to the internet.
+# ---------------------------------------------------------------------------
+#
+# Stages
+#   validate   every branch and MR - a job file that would not load never merges
+#   normalize  branch pushes - fills in short_id and $schema, pushes back
+#   deploy     branch pushes - tells that branch's servers to sync
+#
+# One branch, one system. Pushing to the `AvisSystem` branch deploys to the
+# hosts in CRONHUB_SSH_HOSTS_AvisSystem, and every metric that box exports
+# carries branch="AvisSystem".
+#
+# Required CI/CD variables on the jobs repo:
+#   CRONHUB_ENGINE_PATH        e.g. ops/cronhub-exporter-config
+#   CRONHUB_PUSH_TOKEN         (masked) project access token, write_repository
+#   CRONHUB_SSH_KEY            (type: File, masked) deploy user's private key
+#   CRONHUB_KNOWN_HOSTS        (type: File) ssh-keyscan output for the servers
+#   CRONHUB_SSH_HOSTS_<branch> e.g. CRONHUB_SSH_HOSTS_AvisSystem="deploy@10.0.0.5"
+#   CRONHUB_SSH_HOSTS          optional fallback for branches with no entry
+
+stages:
+  - validate
+  - normalize
+  - deploy
+
+variables:
+  CRONHUB_ENGINE_REF: main
+  JOBS_DIR: jobs
+  CRONHUB_WORK: .cronhub
+
+.cronhub_engine: &cronhub_engine
+  - |
+    set -eu
+    : "${CRONHUB_ENGINE_PATH:?set CRONHUB_ENGINE_PATH to the config repo path}"
+
+    ENGINE_URL="${CRONHUB_ENGINE_URL:-https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CRONHUB_ENGINE_PATH}.git}"
+
+    rm -rf "$CRONHUB_WORK"
+    mkdir -p "$CRONHUB_WORK"
+    git clone --quiet --depth 1 --branch "$CRONHUB_ENGINE_REF" \
+      "$ENGINE_URL" "$CRONHUB_WORK/engine"
+
+    python3 -m venv "$CRONHUB_WORK/venv"
+    # --no-index: install the wheel the config repo ships, never PyPI
+    "$CRONHUB_WORK/venv/bin/pip" install --quiet --no-index \
+      "$CRONHUB_WORK"/engine/vendor/wheels/cronhub-*.whl
+    export PATH="$CI_PROJECT_DIR/$CRONHUB_WORK/venv/bin:$PATH"
+    echo "engine: $(cronhub-validate --help | head -1)"
+
+.cronhub_ssh: &cronhub_ssh
+  - |
+    set -eu
+    : "${CRONHUB_SSH_KEY:?set CRONHUB_SSH_KEY (type File)}"
+    : "${CRONHUB_KNOWN_HOSTS:?set CRONHUB_KNOWN_HOSTS (type File)}"
+    export CRONHUB_SSH_DIR="$CI_PROJECT_DIR/$CRONHUB_WORK/ssh"
+    mkdir -p "$CRONHUB_SSH_DIR"
+    chmod 700 "$CRONHUB_SSH_DIR"
+    install -m 600 "$CRONHUB_SSH_KEY" "$CRONHUB_SSH_DIR/id_deploy"
+    install -m 644 "$CRONHUB_KNOWN_HOSTS" "$CRONHUB_SSH_DIR/known_hosts"
+
+# Looks up CRONHUB_SSH_HOSTS_<branch>, falling back to CRONHUB_SSH_HOSTS.
+# A branch with no hosts is not an error - it is a branch nobody deploys yet.
+.cronhub_hosts: &cronhub_hosts
+  - |
+    set -eu
+    SAFE_BRANCH="$(printf '%s' "$CI_COMMIT_BRANCH" | tr -c 'A-Za-z0-9_' '_')"
+    eval "TARGET_HOSTS=\${CRONHUB_SSH_HOSTS_${SAFE_BRANCH}:-\${CRONHUB_SSH_HOSTS:-}}"
+    if [ -z "$TARGET_HOSTS" ]; then
+      echo "no hosts configured for branch '$CI_COMMIT_BRANCH'"
+      echo "set CRONHUB_SSH_HOSTS_${SAFE_BRANCH} to deploy it"
+      exit 1
+    fi
+    echo "targets for $CI_COMMIT_BRANCH: $TARGET_HOSTS"
+
+cronhub:validate:
+  stage: validate
+  before_script:
+    - *cronhub_engine
+  script:
+    # Loads every file: cron grammar, job type, label names, regexes, and
+    # that no two jobs collide on an id or a display name.
+    - cronhub-validate "$JOBS_DIR"
+    # Proves the crontab renders too, so a deploy cannot fail on something
+    # this stage could have caught. --jobs-dir/--branch is the from-a-repo
+    # form; on a server render reads the deployed branch directories instead.
+    - cronhub-render --jobs-dir "$JOBS_DIR" --branch "${CI_COMMIT_BRANCH:-$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME}" --dry-run
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+# Fills in short_id and $schema and pushes the result back to the branch.
+# Deliberately not run on merge requests: an author should not have to pick a
+# job number, and a bot commit on their branch would only churn the review.
+cronhub:normalize:
+  stage: normalize
+  variables:
+    GIT_DEPTH: "0"   # the default shallow clone cannot push
+  before_script:
+    - *cronhub_engine
+  script:
+    - |
+      set -eu
+      : "${CRONHUB_PUSH_TOKEN:?set CRONHUB_PUSH_TOKEN}"
+      git config user.email "cronhub-ci@${CI_SERVER_HOST}"
+      git config user.name  "cronhub pipeline"
+      git remote set-url origin \
+        "https://oauth2:${CRONHUB_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+
+      git fetch --quiet origin "$CI_COMMIT_BRANCH"
+      git checkout -B "$CI_COMMIT_BRANCH" "$CI_COMMIT_SHA"
+
+      cronhub-fixup "$JOBS_DIR"
+
+      if git diff --quiet; then
+        echo "nothing to normalize"
+      else
+        git add -A
+        # [skip ci], or this commit starts another pipeline, forever
+        git commit -m "chore(cronhub): assign short ids and fix \$schema paths [skip ci]"
+        # A plain push, never --force: if the branch moved while this ran the
+        # push is rejected and the next pipeline redoes the work. Losing
+        # someone else's commit here would silently unschedule their job.
+        git push origin "HEAD:$CI_COMMIT_BRANCH"
+      fi
+
+      # Deploy the commit that came OUT of this step, not the one that went in
+      echo "DEPLOY_SHA=$(git rev-parse HEAD)" > "$CI_PROJECT_DIR/deploy.env"
+      cat "$CI_PROJECT_DIR/deploy.env"
+  artifacts:
+    reports:
+      dotenv: deploy.env
+  rules:
+    - if: $CI_COMMIT_BRANCH
+
+cronhub:deploy:
+  stage: deploy
+  needs: ["cronhub:normalize"]
+  environment:
+    name: cronhub/$CI_COMMIT_BRANCH
+  before_script:
+    - *cronhub_ssh
+    - *cronhub_hosts
+  script:
+    - |
+      set -eu
+      : "${DEPLOY_SHA:?normalize did not produce a sha}"
+      status=0
+      for target in $TARGET_HOSTS; do
+        echo "==> $target: syncing $CI_COMMIT_BRANCH to $DEPLOY_SHA"
+        # The sha, not the branch name: what this pipeline validated is
+        # exactly what the server ends up running, even if the branch has
+        # moved on since.
+        if ssh -i "$CRONHUB_SSH_DIR/id_deploy" \
+               -o UserKnownHostsFile="$CRONHUB_SSH_DIR/known_hosts" \
+               -o BatchMode=yes "$target" \
+               "sudo /usr/local/bin/cronhub-sync '$CI_COMMIT_BRANCH' '$DEPLOY_SHA'"; then
+          echo "==> $target: ok"
+        else
+          echo "==> $target: FAILED (it kept its previous config)" >&2
+          status=1
+        fi
+      done
+      exit $status
+  rules:
+    - if: $CI_COMMIT_BRANCH
+
+# Roll back without reverting a commit: run manually with ROLLBACK_SHA set.
+cronhub:rollback:
+  stage: deploy
+  needs: []
+  environment:
+    name: cronhub/$CI_COMMIT_BRANCH
+  before_script:
+    - *cronhub_ssh
+    - *cronhub_hosts
+  script:
+    - |
+      set -eu
+      : "${ROLLBACK_SHA:?set ROLLBACK_SHA to the commit to go back to}"
+      for target in $TARGET_HOSTS; do
+        echo "==> $target: rolling back to $ROLLBACK_SHA"
+        ssh -i "$CRONHUB_SSH_DIR/id_deploy" \
+            -o UserKnownHostsFile="$CRONHUB_SSH_DIR/known_hosts" \
+            -o BatchMode=yes "$target" \
+            "sudo /usr/local/bin/cronhub-sync '$CI_COMMIT_BRANCH' '$ROLLBACK_SHA'"
+      done
+  rules:
+    - if: $CI_COMMIT_BRANCH
+      when: manual
+      allow_failure: true

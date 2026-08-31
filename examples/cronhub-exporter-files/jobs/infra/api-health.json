@@ -1,0 +1,16 @@
+{
+  "$schema": "../../schema/job.schema.json",
+  "short_id": 3,
+  "name": "Public API health",
+  "description": "Hits the health endpoint and reads the reported queue size out of the response.",
+
+  "cron": "*/5 * * * *",
+  "type": "http",
+  "method": "GET",
+  "url": "https://api.example.com/health",
+  "headers": { "Accept": "application/json" },
+  "timeout": 30,
+
+  "thresholds": { "red": 1000, "yellow": 500, "direction": "above" },
+  "labels": { "panelname": "API health", "team": "platform" }
+}

@@ -1,24 +1,90 @@
-############################################################################
-include:  
-  - project: 'iac/cd-scripts'
-    ref: main
-    file: 'release.yml' 
-  - project: 'iac/cd-scripts'
-    ref: main
-    file: 'build.yml'
-  - project: 'iac/cd-scripts'
-    ref: main
-    file: 'deploy.yml'
-  - project: 'iac/cd-scripts'
-    ref: main
-    file: 'rollback.yml'        
-############################################################################
+# Pipeline for the cronhub engine (cronhub-exporter-config).
+#
+# This repo changes rarely. The one that changes daily is the jobs repo,
+# whose pipeline lives here too - see ci/jobs-repo.yml.
+#
+# No `image:` anywhere: these run on a shell runner. The runner host needs
+# git, python3 (>= 3.9) with python3-venv, and bash.
+
 stages:
-  - release
+  - test
   - build
-  - deploy
-  - rollback
-############################################################################
+
 variables:
-  PROJECT_NAME: $CI_PROJECT_NAME
-############################################################################
+  CRONHUB_VENV: .ci-venv
+
+.venv: &venv
+  - |
+    set -eu
+    rm -rf "$CRONHUB_VENV"
+    python3 -m venv "$CRONHUB_VENV"
+    "$CRONHUB_VENV/bin/pip" install --quiet --upgrade pip
+    export PATH="$CI_PROJECT_DIR/$CRONHUB_VENV/bin:$PATH"
+    python -V
+
+test:
+  stage: test
+  before_script:
+    - *venv
+  script:
+    - pip install --quiet -e ".[dev]"
+    - pytest -q
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+# The generated crontab and the deploy scripts are the parts that fail at
+# 3am rather than in review, so they get linted too. Skipped rather than
+# failed when shellcheck is not on the runner.
+shellcheck:
+  stage: test
+  script:
+    - |
+      if ! command -v shellcheck >/dev/null; then
+        echo "shellcheck not installed on this runner, skipping"
+        exit 0
+      fi
+      shellcheck deploy/cronhub-sync deploy/install.sh \
+                 deploy/install-job-tools.sh deploy/fetch-offline-packages.sh \
+                 tests/integration.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+# End to end: install the engine from the vendored wheel, sync a throwaway
+# config repo, run a generated cron line for real, and prove a broken commit
+# is refused. Every path is redirected under /tmp, so this is safe to run on
+# a shell runner.
+integration:
+  stage: test
+  script:
+    - bash tests/integration.sh "$CI_PROJECT_DIR"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+# Rebuilds vendor/wheels/cronhub-*.whl. The jobs repos install the engine
+# from that wheel with --no-index, so it has to match the source - and the
+# vendored copy is easy to forget after a code change.
+wheel:
+  stage: build
+  before_script:
+    - *venv
+  script:
+    - |
+      set -eu
+      pip install --quiet build
+      python -m build --wheel --outdir dist .
+      if ! diff -q <(unzip -p dist/cronhub-*.whl 'cronhub/model.py') \
+                   cronhub/model.py >/dev/null 2>&1; then
+        echo "built wheel does not match the source tree" >&2
+        exit 1
+      fi
+      echo "Refresh the vendored copy with:"
+      echo "  python -m build --wheel --outdir vendor/wheels ."
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 30 days
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

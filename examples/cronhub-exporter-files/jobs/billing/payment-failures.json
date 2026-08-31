@@ -1,0 +1,14 @@
+{
+  "$schema": "../../schema/job.schema.json",
+  "short_id": 2,
+  "name": "Payment failures (1h)",
+  "description": "Declined payments in the last hour. Rising is bad.",
+
+  "cron": "0 * * * *",
+  "type": "shell",
+  "command": "psql -h db01 -d billing -t -A -c \"SELECT count(*) FROM payments WHERE status = 'failed' AND created_at > now() - interval '1 hour'\"",
+  "timeout": 300,
+
+  "thresholds": { "red": 50, "yellow": 20, "direction": "above" },
+  "labels": { "panelname": "Failed payments/h", "team": "billing" }
+}

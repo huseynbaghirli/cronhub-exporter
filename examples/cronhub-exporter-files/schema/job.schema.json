@@ -1,0 +1,135 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://cronhub/job.schema.json",
+  "title": "CronHub job",
+  "description": "One scheduled job. The file's folder becomes the `folder` label and the filename becomes the job id.",
+  "type": "object",
+  "required": ["name", "cron", "type"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Relative path to this schema, so editors validate the file as you type. The pipeline corrects it to match the folder the job lives in, so a copied job does not need its ../ fixed by hand."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Human name. Shown as job_name and on the dashboard. Must be unique within its folder."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 300,
+      "description": "What this job measures and who cares. Ends up as a comment in the generated crontab."
+    },
+    "cron": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Standard 5-field crontab expression, or @hourly/@daily/@weekly/@monthly.",
+      "examples": ["*/10 * * * *", "0 3 * * *", "30 6 * * 1-5", "@hourly"]
+    },
+    "timezone": {
+      "type": "string",
+      "default": "Asia/Baku",
+      "description": "IANA timezone the cron expression is interpreted in.",
+      "examples": ["Asia/Baku", "UTC"]
+    },
+    "type": {
+      "enum": ["shell", "http"],
+      "description": "shell runs a bash script; http makes a request and reads the response body."
+    },
+    "command": {
+      "type": "string",
+      "description": "shell only. Runs under `set -euo pipefail`, so the job fails on the first failing line. Print a number, a JSON object, or a JSON array on stdout. NEVER put credentials here - use /etc/cronhub/cronhub.env on the server."
+    },
+    "url": {
+      "type": "string",
+      "pattern": "^https?://",
+      "description": "http only. Absolute URL."
+    },
+    "method": {
+      "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+      "default": "GET",
+      "description": "http only."
+    },
+    "headers": {
+      "type": "object",
+      "additionalProperties": {"type": "string"},
+      "description": "http only. Request headers."
+    },
+    "body": {
+      "type": "string",
+      "description": "http only. Request body, sent as-is."
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "false parks the job: no cron entry, no metrics, but the file stays in git as a record."
+    },
+    "timeout": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Seconds before the run is killed. Defaults to 3600 (shell) or 60 (http). Keep it under the schedule interval."
+    },
+    "metrics_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "false runs the job for its side effects without exporting anything."
+    },
+    "value_regex": {
+      "type": "string",
+      "description": "Pull the number out of noisy output. A named group `value` wins, then group 1, then the whole match. Ignored when the output is JSON with a `value` key.",
+      "examples": ["failures:\\s*(?P<value>\\d+)"]
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Turns the value into cronhub_job_status: 0 OK, 1 WARNING, 2 CRITICAL.",
+      "properties": {
+        "red": {"type": ["number", "null"], "description": "Critical threshold."},
+        "yellow": {"type": ["number", "null"], "description": "Warning threshold."},
+        "direction": {
+          "enum": ["above", "below"],
+          "default": "above",
+          "description": "above: bigger is worse. below: smaller is worse (e.g. warn under 100, critical under 50)."
+        }
+      }
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": {"type": ["string", "number", "boolean", "null"]},
+      "description": "Extra Prometheus labels. Names must match [a-zA-Z_][a-zA-Z0-9_]*. job_id, short_id, job_name, branch, folder, subjob and list are reserved. `panelname` overrides the dashboard box title.",
+      "examples": [{"panelname": "Active subscriptions", "team": "billing"}]
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$",
+      "description": "Override the derived id (<folder>.<filename>). Set this only to preserve the id of a job migrated from the old UI, so existing Grafana panels keep matching."
+    },
+    "short_id": {
+      "type": ["integer", "string"],
+      "minimum": 1,
+      "description": "The short, human-friendly job number (#12). Assigned automatically by the pipeline from short-ids.json and written back into this file - do not set or renumber it by hand. A string is accepted only because that is how the old UI's export wrote it."
+    },
+    "threshold_red": {"type": ["number", "null"], "description": "Deprecated flat form, accepted from migrated exports. Prefer thresholds.red."},
+    "threshold_yellow": {"type": ["number", "null"], "description": "Deprecated flat form. Prefer thresholds.yellow."},
+    "threshold_direction": {"enum": ["above", "below"], "description": "Deprecated flat form. Prefer thresholds.direction."},
+    "extra_labels": {"type": "object", "description": "Deprecated flat form. Prefer labels."}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"type": {"const": "shell"}}, "required": ["type"]},
+      "then": {
+        "required": ["command"],
+        "not": {"anyOf": [
+          {"required": ["url"]}, {"required": ["method"]},
+          {"required": ["headers"]}, {"required": ["body"]}
+        ]}
+      }
+    },
+    {
+      "if": {"properties": {"type": {"const": "http"}}, "required": ["type"]},
+      "then": {"required": ["url"], "not": {"required": ["command"]}}
+    }
+  ]
+}

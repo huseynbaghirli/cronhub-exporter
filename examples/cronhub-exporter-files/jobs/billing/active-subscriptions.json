@@ -1,0 +1,14 @@
+{
+  "$schema": "../../schema/job.schema.json",
+  "short_id": 1,
+  "name": "Active subscriptions",
+  "description": "Subscriptions currently in a paying state.",
+
+  "cron": "*/10 * * * *",
+  "type": "shell",
+  "command": "psql -h db01 -d billing -t -A -c \"SELECT count(*) FROM subscriptions WHERE status = 'active'\"",
+  "timeout": 120,
+
+  "thresholds": { "red": 500, "yellow": 800, "direction": "below" },
+  "labels": { "panelname": "Active subscriptions", "team": "billing" }
+}

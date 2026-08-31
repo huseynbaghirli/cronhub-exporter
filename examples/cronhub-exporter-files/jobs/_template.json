@@ -1,0 +1,16 @@
+{
+  "$schema": "../schema/job.schema.json",
+
+  "name": "Copy me",
+  "description": "One line: what this measures and who cares when it moves.",
+
+  "cron": "*/15 * * * *",
+  "timezone": "Asia/Baku",
+
+  "type": "shell",
+  "command": "psql -h db01 -d app -t -A -c \"SELECT count(*) FROM something\"",
+  "timeout": 120,
+
+  "thresholds": { "red": null, "yellow": null, "direction": "above" },
+  "labels": { "panelname": "Copy me" }
+}

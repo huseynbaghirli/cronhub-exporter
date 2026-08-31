@@ -1,0 +1,13 @@
+{
+  "$schema": "../../schema/job.schema.json",
+  "short_id": 4,
+  "name": "Throughput per branch",
+  "description": "A JSON array becomes one series per row and column: the first key labels the row (list), every other numeric key becomes a subjob.",
+
+  "cron": "0 * * * *",
+  "type": "shell",
+  "command": "psql -h db01 -d app -t -A -c \"SELECT json_agg(row_to_json(t)) FROM (SELECT branch, inbound, outbound FROM branch_stats) t\"",
+  "timeout": 300,
+
+  "labels": { "panelname": "Branch throughput", "team": "platform" }
+}

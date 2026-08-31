@@ -1,0 +1,20 @@
+# Everything here is checked out on a Linux VM. A CRLF line ending in a
+# shell script turns its shebang into `/usr/bin/env bash\r`, which fails as
+# "bad interpreter" - and a CRLF in the generated crontab breaks cron the
+# same way. Pin LF regardless of the contributor's core.autocrlf.
+* text=auto eol=lf
+
+# Vendored offline packages. `text=auto` above would normally leave these
+# alone, but marking them explicitly means a mis-detection can never corrupt
+# an RPM that only gets opened months later on an air-gapped box.
+*.rpm binary
+*.deb binary
+*.whl binary
+*.zip binary
+*.tar binary
+*.gz  binary
+*.bz2 binary
+*.xz  binary
+
+*.png binary
+*.jpg binary

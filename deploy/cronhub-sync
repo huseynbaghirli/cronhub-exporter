@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+#
+# cronhub-sync - deploy one branch of the jobs repo onto this machine.
+#
+#     cronhub-sync <branch> [<sha>]
+#
+# This is the only thing the pipeline runs on the server:
+#
+#     ssh deploy@host sudo /usr/local/bin/cronhub-sync AvisSystem <git-sha>
+#
+# ---------------------------------------------------------------------------
+# Each branch gets its own directory, and nothing is ever checked out in
+# place:
+#
+#     /etc/cronhub/repo.git                       bare mirror, one per box
+#     /etc/cronhub/branches/AvisSystem/
+#         releases/9c8e2d.../                     extracted tree
+#         releases/4f2a1b.../
+#         current -> releases/9c8e2d...           atomic symlink
+#
+# Cron lines are written against `<branch>/current/jobs/...`. Two things fall
+# out of that, and both are the point:
+#
+#   * A branch is never switched underneath a scheduled job. Deploying
+#     Haproxy cannot change what an AvisSystem cron line resolves to, so a
+#     box can serve several branches at once.
+#   * A deploy is atomic. The new commit is extracted into a fresh release
+#     directory, validated there, and only then does `current` move - by
+#     rename(2), which is atomic. A job firing mid-deploy reads either the
+#     whole old tree or the whole new one, never a half-written file. An
+#     in-place `git checkout` cannot promise that.
+#
+# The exporter re-reads the trees on every scrape, so nothing needs
+# restarting here.
+
+set -euo pipefail
+
+BRANCHES_DIR="${CRONHUB_BRANCHES_DIR:-/etc/cronhub/branches}"
+MIRROR_DIR="${CRONHUB_MIRROR_DIR:-/etc/cronhub/repo.git}"
+JOBS_SUBDIR="${CRONHUB_JOBS_SUBDIR:-jobs}"
+TEXTFILE_DIR="${CRONHUB_TEXTFILE_DIR:-/var/lib/cronhub/textfile}"
+STATE_DIR="${CRONHUB_STATE_DIR:-/var/lib/cronhub}"
+VENV_BIN="${CRONHUB_VENV_BIN:-/opt/cronhub/venv/bin}"
+KEEP_RELEASES="${CRONHUB_KEEP_RELEASES:-5}"
+
+BRANCH="${1:-}"
+TARGET="${2:-}"
+
+usage() {
+  cat >&2 <<EOF
+usage: cronhub-sync <branch> [<sha>]
+
+  <branch>  branch of the jobs repo to deploy, e.g. AvisSystem
+  <sha>     commit to deploy (default: the branch tip)
+
+Deployed branches on this machine:
+EOF
+  if [[ -d "$BRANCHES_DIR" ]]; then
+    find "$BRANCHES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' 2>/dev/null >&2 || true
+  fi
+}
+
+log()  { printf '[cronhub-sync] %s\n' "$*"; }
+fail() { printf '[cronhub-sync] ERROR: %s\n' "$*" >&2; }
+
+if [[ -z "$BRANCH" ]]; then
+  fail "no branch given"
+  usage
+  exit 1
+fi
+
+# The branch name becomes a directory name and a metric label.
+if [[ ! "$BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  fail "refusing branch name '$BRANCH' (letters, digits, and . _ - only)"
+  exit 1
+fi
+
+BRANCH_DIR="$BRANCHES_DIR/$BRANCH"
+RELEASES_DIR="$BRANCH_DIR/releases"
+CURRENT_LINK="$BRANCH_DIR/current"
+
+write_sync_metrics() {
+  local ok="$1" sha="$2"
+  local tmp
+  mkdir -p "$TEXTFILE_DIR"
+  tmp="$(mktemp "${TEXTFILE_DIR}/._sync.prom.XXXXXX")"
+  {
+    # Existing lines for OTHER branches are preserved: this file carries one
+    # sample per branch, and a Haproxy deploy must not erase the record of
+    # the last AvisSystem one.
+    if [[ -f "${TEXTFILE_DIR}/_sync.prom" ]]; then
+      grep -v "branch=\"${BRANCH}\"" "${TEXTFILE_DIR}/_sync.prom" || true
+    fi
+    printf 'cronhub_deploy_success{branch="%s"} %s\n' "$BRANCH" "$ok"
+    printf 'cronhub_deploy_timestamp_seconds{branch="%s",sha="%s"} %s\n' \
+      "$BRANCH" "$sha" "$(date +%s)"
+  } > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "${TEXTFILE_DIR}/_sync.prom"
+}
+
+STAGED_RELEASE=""
+on_error() {
+  # A half-extracted release must never be left where the next run could
+  # mistake it for a good one.
+  [[ -n "$STAGED_RELEASE" && -d "$STAGED_RELEASE" ]] && rm -rf "$STAGED_RELEASE"
+  write_sync_metrics 0 "${TARGET_SHA:-unknown}"
+  if [[ -L "$CURRENT_LINK" ]]; then
+    fail "sync failed; $BRANCH is still running $(basename "$(readlink -f "$CURRENT_LINK")")"
+  else
+    fail "sync failed; $BRANCH has no deployed release"
+  fi
+}
+trap on_error ERR
+
+mkdir -p "$TEXTFILE_DIR" "$STATE_DIR"
+
+# --- the mirror -----------------------------------------------------------
+if [[ ! -d "$MIRROR_DIR" ]]; then
+  fail "$MIRROR_DIR does not exist - run deploy/install.sh first"
+  exit 1
+fi
+
+log "fetching $BRANCH"
+git --git-dir="$MIRROR_DIR" fetch --quiet --prune origin \
+  "+refs/heads/*:refs/heads/*"
+
+if ! git --git-dir="$MIRROR_DIR" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  fail "branch '$BRANCH' does not exist in the jobs repo"
+  exit 1
+fi
+
+BRANCH_TIP="$(git --git-dir="$MIRROR_DIR" rev-parse "refs/heads/$BRANCH")"
+
+if [[ -z "$TARGET" ]]; then
+  TARGET_SHA="$BRANCH_TIP"
+  log "no sha given, using the tip of $BRANCH"
+else
+  if ! TARGET_SHA="$(git --git-dir="$MIRROR_DIR" rev-parse --verify --quiet "${TARGET}^{commit}")"; then
+    fail "cannot resolve '$TARGET' to a commit"
+    exit 1
+  fi
+  # A sha from another branch would silently fill this branch's directory
+  # with the wrong system's jobs - and they would deploy under the wrong
+  # metric label. Refuse it.
+  if ! git --git-dir="$MIRROR_DIR" merge-base --is-ancestor "$TARGET_SHA" "$BRANCH_TIP"; then
+    fail "commit ${TARGET_SHA:0:8} is not on branch '$BRANCH'"
+    exit 1
+  fi
+fi
+
+SHORT_SHA="$(git --git-dir="$MIRROR_DIR" rev-parse --short "$TARGET_SHA")"
+log "target: $BRANCH @ $SHORT_SHA"
+
+# --- the branch directory -------------------------------------------------
+if [[ ! -d "$BRANCH_DIR" ]]; then
+  log "first deploy of '$BRANCH' on this machine, creating $BRANCH_DIR"
+fi
+mkdir -p "$RELEASES_DIR"
+
+PREVIOUS_RELEASE=""
+if [[ -L "$CURRENT_LINK" ]]; then
+  PREVIOUS_RELEASE="$(readlink -f "$CURRENT_LINK")"
+  log "currently running $(basename "$PREVIOUS_RELEASE")"
+fi
+
+# --- extract the release --------------------------------------------------
+RELEASE_DIR="$RELEASES_DIR/$TARGET_SHA"
+if [[ -d "$RELEASE_DIR" ]]; then
+  log "release $SHORT_SHA is already extracted, reusing it"
+else
+  STAGED_RELEASE="$RELEASE_DIR.staging.$$"
+  rm -rf "$STAGED_RELEASE"
+  mkdir -p "$STAGED_RELEASE"
+  # `git archive` writes a plain tree with no .git in it: the release is
+  # data, not a working copy, and nothing on the box can accidentally
+  # commit to or check out inside it.
+  git --git-dir="$MIRROR_DIR" archive --format=tar "$TARGET_SHA" \
+    | tar -x -C "$STAGED_RELEASE"
+
+  log "validating $SHORT_SHA before it goes live"
+  "$VENV_BIN/cronhub-validate" "$STAGED_RELEASE/$JOBS_SUBDIR"
+
+  chmod -R a+rX "$STAGED_RELEASE"
+  mv -T "$STAGED_RELEASE" "$RELEASE_DIR"
+  STAGED_RELEASE=""
+  log "validation passed"
+fi
+
+# --- swap ------------------------------------------------------------------
+# ln -sfn writes the new link beside the old one; mv -T replaces it in a
+# single rename(2). A job resolving the path during the swap gets one or the
+# other, never a missing directory.
+ln -sfn "$RELEASE_DIR" "$CURRENT_LINK.new"
+mv -T "$CURRENT_LINK.new" "$CURRENT_LINK"
+log "current -> releases/$SHORT_SHA"
+
+# --- regenerate the crontab across every branch ---------------------------
+"$VENV_BIN/cronhub-render"
+
+printf '%s\n' "$TARGET_SHA" > "$STATE_DIR/current-sha.$BRANCH"
+if [[ -n "$PREVIOUS_RELEASE" ]]; then
+  printf '%s\n' "$(basename "$PREVIOUS_RELEASE")" > "$STATE_DIR/previous-sha.$BRANCH"
+fi
+
+# --- prune old releases ---------------------------------------------------
+# Keeps rollback cheap without letting the disk fill. The live release is
+# never a candidate, whatever its age.
+mapfile -t OLD < <(
+  find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null \
+  | sort -rn | tail -n "+$((KEEP_RELEASES + 1))" | cut -d' ' -f2-
+)
+for old in "${OLD[@]:-}"; do
+  [[ -z "$old" ]] && continue
+  [[ "$old" == "$RELEASE_DIR" ]] && continue
+  rm -rf "$old"
+  log "pruned old release $(basename "$old")"
+done
+
+write_sync_metrics 1 "$TARGET_SHA"
+
+trap - ERR
+log "done - $BRANCH is running $SHORT_SHA"
+if [[ -n "$PREVIOUS_RELEASE" && "$PREVIOUS_RELEASE" != "$RELEASE_DIR" ]]; then
+  log "to roll back: cronhub-sync $BRANCH $(basename "$PREVIOUS_RELEASE")"
+fi
